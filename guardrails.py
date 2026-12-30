@@ -62,7 +62,7 @@ BANGLISH_WORDS = {
     "ami", "amar", "amake", "apni", "apnar", "apnader", "ki", "koto", "kobe", "kivabe", "kibhabe", "keno",
     "korbo", "korte", "korun", "koren", "koro", "kore", "korsi", "korchi", "chai", "hobe", "hoy", "hoise",
     "hoyeche", "hocche", "geche", "gese", "nai", "nei", "ache", "ase", "theke", "jonno", "bolun", "dekhan",
-    "hariye", "bhul", "ekta", "eta", "din", "parbo", "parchi", "lagbe",
+    "hariye", "bhul", "ekta", "parbo", "parchi", "lagbe",
 }
 
 

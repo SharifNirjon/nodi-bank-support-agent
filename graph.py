@@ -35,6 +35,8 @@ MAX_TOOL_CALLS = 5  # per customer message
 
 Reason = Literal["complaint", "suspected_fraud", "human_request", "low_confidence", "verification_failed"]
 Language = Literal["english", "bangla", "banglish"]
+URGENT_REASONS = {"complaint", "suspected_fraud", "human_request"}
+VERIFICATION_FAILED = json.dumps({"verified": False})
 
 
 # ---------- State ----------
@@ -146,14 +148,26 @@ def refusal_reason(state: State, call: dict) -> str | None:
     return None
 
 
+def fallback_reply(messages: list) -> str:
+    """The fixed reply for when the model has no usable one."""
+    language = detect_language(messages)
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        # A card that was just blocked matters more than whatever the model failed to say.
+        if isinstance(message, ToolMessage) and message.text.startswith('{"success": true'):
+            return fixed.CARD_BLOCKED[language].format(reference=json.loads(message.text)["reference"])
+    return fixed.NOT_AVAILABLE[language]
+
+
 def lock_and_hand_off(state: State, tool_message: ToolMessage) -> dict:
     """Too many wrong OTPs: lock the chat and create the handoff here, without the model."""
     language = detect_language(state["messages"])
-    request = customer_texts(state["messages"])[0][:200]
+    wrote = mask(" / ".join(customer_texts(state["messages"])))[:300]  # mask first, so no number is cut in half
     handoff = handoff_to_human.invoke({
         "reason": "verification_failed",
         "language": language,
-        "summary": f'Verification stopped after too many wrong OTPs. The customer first wrote: "{request}"',
+        "summary": f'Verification stopped after too many wrong OTPs. The customer wrote: "{wrote}"',
     })
     return {"locked": True, "handoff": handoff, "messages": [tool_message, AIMessage(fixed.LOCKED[language])]}
 
@@ -170,7 +184,7 @@ def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
         if state.get("locked") or state.get("handoff"):
             return {"messages": [AIMessage(fixed.HANDOFF[language])]}
         if count_this_turn(state["messages"], ToolMessage) >= MAX_TOOL_CALLS:
-            return {"messages": [AIMessage(fixed.NOT_AVAILABLE[language])]}
+            return {"messages": [AIMessage(fallback_reply(state["messages"]))]}
 
         # Every OTP must be checked and counted, so this doesn't wait for the model to ask for it.
         customer_just_wrote = isinstance(state["messages"][-1], HumanMessage)
@@ -183,7 +197,13 @@ def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
         response = model.invoke(system + state["messages"])
         # Keep only the first tool call, even if the model asks for several.
         calls = [{**call, "args": clean_args(call["args"])} for call in response.tool_calls[:1]]
-        text = response.text or ("" if calls else fixed.NOT_AVAILABLE[language])
+
+        # After a wrong OTP the reply is always the same, unless the customer also needs a human.
+        if state["messages"][-1].text == VERIFICATION_FAILED:
+            urgent = [call for call in calls if call["args"].get("reason") in URGENT_REASONS]
+            return {"messages": [AIMessage("" if urgent else fixed.VERIFY_FAILED[language], tool_calls=urgent)]}
+
+        text = response.text or ("" if calls else fallback_reply(state["messages"]))
         return {"messages": [AIMessage(text, tool_calls=calls)]}
 
     def guard(state: State) -> dict:
@@ -223,8 +243,7 @@ def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
             failed = state.get("failed_otp_count", 0) + 1
             if max(failed, failed_by_account[account_id]) >= MAX_FAILED_OTPS:
                 return {"failed_otp_count": failed, **lock_and_hand_off(state, tool_message)}
-            reply = AIMessage(fixed.VERIFY_FAILED[detect_language(state["messages"])])
-            return {"failed_otp_count": failed, "messages": [tool_message, reply]}
+            return {"failed_otp_count": failed, "messages": [tool_message]}
 
         return {"messages": [tool_message]}
 
@@ -237,8 +256,7 @@ def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
         if count_this_turn(state["messages"], SystemMessage):  # already retried once
             if not problems:
                 return {}  # a correct answer in the wrong script is still better than no answer
-            language = detect_language(state["messages"])
-            return {"messages": [AIMessage(fixed.NOT_AVAILABLE[language], id=draft.id)]}  # same id: replaces it
+            return {"messages": [AIMessage(fallback_reply(state["messages"]), id=draft.id)]}  # same id: replaces it
 
         note = "Your last draft was not shown. "
         if problems:

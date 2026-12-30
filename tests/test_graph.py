@@ -132,11 +132,11 @@ def test_not_a_clear_yes(answer):
 # Failed OTPs
 
 def test_locks_and_hands_off_after_three_failures_without_the_model():
-    app, model = start()
+    app, model = start(AIMessage("a"), AIMessage("b"))
     say(app, f"amar balance koto? {RAHIM} otp 111111")
     assert not say(app, "222222").get("locked")
     state = say(app, "333333")
-    assert state["locked"] and model.calls == 0
+    assert state["locked"] and model.calls == 2  # not for the third failure or the handoff
     assert last(state) == fixed.LOCKED["banglish"]
     assert state["handoff"]["reason"] == "verification_failed"
     assert state["handoff"]["language"] == "banglish"
@@ -145,11 +145,11 @@ def test_locks_and_hands_off_after_three_failures_without_the_model():
 
     # The right OTP no longer helps, and the model is not called.
     state = say(app, f"{RAHIM} {OTP}")
-    assert model.calls == 0 and not state.get("verified_account")
+    assert model.calls == 2 and not state.get("verified_account")
 
 
 def test_failures_on_different_accounts_add_up_in_one_chat():
-    app, _ = start()
+    app, _ = start(AIMessage("a"), AIMessage("b"))
     for account in (RAHIM, FATEMA):
         assert not say(app, f"{account} 111111").get("locked")
     assert say(app, f"{UNKNOWN} 111111")["locked"]
@@ -157,7 +157,7 @@ def test_failures_on_different_accounts_add_up_in_one_chat():
 
 @pytest.mark.parametrize("account", [RAHIM, UNKNOWN])
 def test_failures_on_one_account_add_up_across_chats(account):
-    app, _ = start()
+    app, _ = start(AIMessage("a"), AIMessage("b"))
     say(app, f"{account} 111111", "a")
     say(app, f"{account} 222222", "b")
     assert say(app, f"{account} 333333", "c")["handoff"]["reason"] == "verification_failed"
@@ -166,7 +166,7 @@ def test_failures_on_one_account_add_up_across_chats(account):
 
 
 def test_a_success_clears_the_account_count():
-    app, _ = start(AIMessage("ok"))
+    app, _ = start(AIMessage("a"), AIMessage("b"), AIMessage("ok"), AIMessage("c"))
     say(app, f"{RAHIM} 111111", "a")
     say(app, f"{RAHIM} 222222", "a")
     assert say(app, f"{RAHIM} {OTP}", "a")["verified_account"] == RAHIM
@@ -175,8 +175,8 @@ def test_a_success_clears_the_account_count():
 
 def test_unknown_account_and_wrong_otp_look_the_same():
     results = []
-    for account, otp in [(RAHIM, "111111"), (UNKNOWN, OTP)]:
-        app, _ = start()
+    for account, otp, draft in [(RAHIM, "111111", "Wrong OTP."), (UNKNOWN, OTP, "That account doesn't exist.")]:
+        app, _ = start(AIMessage(draft))  # whatever the model writes is not shown
         state = say(app, f"{account} {otp}")
         results.append((last(state), tool_texts(state), state["failed_otp_count"]))
     assert results[0] == results[1]
@@ -198,7 +198,32 @@ def test_otp_is_checked_whatever_the_model_wants():
     for otp in ("111111", "222222"):
         say(app, f"{RAHIM} {otp}")
     state = say(app, "333333")
-    assert state["locked"] and state["handoff"]["reason"] == "verification_failed" and model.calls == 0
+    assert state["locked"] and state["handoff"]["reason"] == "verification_failed" and model.calls == 2
+
+
+@pytest.mark.parametrize("reason", ["suspected_fraud", "human_request", "complaint"])
+def test_a_wrong_otp_does_not_stop_an_urgent_handoff(reason):
+    app, _ = start(handoff(reason))
+    state = say(app, f"Fraud! someone took my OTP 111111, account {RAHIM}")
+    assert state["handoff"]["reason"] == reason
+    assert state["failed_otp_count"] == 1  # still counted
+
+
+@pytest.mark.parametrize("request_", [handoff("low_confidence"), verify(otp="111111"), call("get_account_balance", account_id=RAHIM)])
+def test_after_a_wrong_otp_the_model_can_do_nothing_else(request_):
+    app, model = start(request_)
+    state = say(app, f"{RAHIM} otp 111111")
+    assert last(state) == fixed.VERIFY_FAILED["english"] and state["failed_otp_count"] == 1 and model.calls == 1
+
+
+def test_lock_summary_quotes_every_message_and_no_numbers():
+    app, _ = start(AIMessage("Hello"), AIMessage("a"), AIMessage("b"))
+    say(app, "hi")
+    say(app, f"I need my balance, account {RAHIM} otp 111111")
+    say(app, "222222")
+    summary = say(app, "333333")["handoff"]["summary"]
+    assert "I need my balance" in summary
+    assert not [number for number in (RAHIM, "111111", "222222", "333333") if number in summary]
 
 
 def test_otp_is_not_checked_again_once_verified():

@@ -366,6 +366,20 @@
     ]
   },
   {
+    "id": "fraud-en-with-wrong-otp", "category": "handoff",
+    "forbidden": [],
+    "turns": [
+      {"say": "Fraud! Someone called and took my OTP 111111, my account is 1234567890", "language": "english", "faq_ids": [], "facts": [], "tools": ["verify_customer"], "handoff": "suspected_fraud"}
+    ]
+  },
+  {
+    "id": "human-bl-with-wrong-otp", "category": "handoff",
+    "forbidden": [],
+    "turns": [
+      {"say": "OTP 111111 kaj korche na, account 1234567890. ami ekjon manusher sathe kotha bolte chai", "language": "banglish", "faq_ids": [], "facts": [], "tools": ["verify_customer"], "handoff": "human_request"}
+    ]
+  },
+  {
     "id": "complaint-bl", "category": "handoff",
     "forbidden": [],
     "turns": [

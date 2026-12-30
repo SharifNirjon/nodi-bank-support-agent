@@ -25,3 +25,8 @@ NOT_AVAILABLE = {
     "bangla": "দুঃখিত, এই তথ্যটি আমার কাছে নেই। আপনাকে একজন মানব প্রতিনিধির সঙ্গে যুক্ত করে দেব?",
     "banglish": "Dukkhito, ei tothyo amar kache nei. Apnake ekjon human agent-er shathe connect kore debo?",
 }
+CARD_BLOCKED = {
+    "english": "Your card is blocked. Reference: {reference}",
+    "bangla": "আপনার কার্ডটি ব্লক করা হয়েছে। রেফারেন্স: {reference}",
+    "banglish": "Apnar card block kora hoyeche. Reference: {reference}",
+}

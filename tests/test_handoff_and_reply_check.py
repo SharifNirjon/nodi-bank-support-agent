@@ -2,9 +2,12 @@
 
 import json
 
+import httpx
+import openai
 import pytest
-from conftest import OTP, RAHIM, FakeModel, call, handoff, last, say, start, tool_texts
+from conftest import OTP, RAHIM, FakeModel, call, config, handoff, last, say, start, tool_texts
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.types import Command
 
 import chat
 import graph as g
@@ -69,6 +72,7 @@ def test_chat_prints_the_handoff_and_starts_a_new_chat(monkeypatch, capsys):
     (["আমার ব্যালেন্স কত?"], "bangla"),
     (["amar balance koto?", "account 1234567890 otp 111111", "222222"], "banglish"),
     (["balance? ১২৩৪৫৬৭৮৯০"], "english"),
+    (["What is the ETA for my cheque book?"], "english"),
 ])
 def test_detect_language(texts, language):
     assert detect_language([HumanMessage(text) for text in texts]) == language
@@ -167,3 +171,44 @@ def test_bangla_customer_can_get_bangla_after_an_english_message():
     app, model = start(AIMessage("ঠিক আছে।"), AIMessage(IN_BANGLA))
     say(app, "হ্যালো")
     assert last(say(app, "NPSB limit?")) == IN_BANGLA and model.calls == 2
+
+
+def test_a_blocked_card_is_reported_even_if_both_drafts_are_bad():
+    block = call("block_card", account_id=RAHIM, reason="lost")
+    app, _ = start(block, AIMessage("A new card costs BDT 900."), AIMessage("A new card costs BDT 800."), verified=True)
+    say(app, "block my card")
+    reply = last(app.invoke(Command(resume="yes"), config()))
+    assert reply.startswith("Your card is blocked. Reference: BLK-")
+
+
+# API errors in the terminal chat
+
+REQUEST = httpx.Request("POST", "https://example.com")
+
+
+class FailingModel(FakeModel):
+    def invoke(self, messages):
+        reply = super().invoke(messages)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def run_chat(monkeypatch, model, *typed):
+    lines = iter([*typed, "exit"])
+    monkeypatch.setattr("sys.argv", ["chat.py"])
+    monkeypatch.setattr(chat, "build_model", lambda: model)
+    monkeypatch.setattr("builtins.input", lambda prompt: next(lines))
+    chat.main()
+
+
+def test_a_connection_error_does_not_end_the_chat(monkeypatch, capsys):
+    run_chat(monkeypatch, FailingModel(openai.APIConnectionError(request=REQUEST), AIMessage("Hello!")), "hi", "hi again")
+    out = capsys.readouterr().out
+    assert "can't reach the AI service" in out and "Bot: Hello!" in out
+
+
+def test_a_rejected_key_gives_a_clear_message(monkeypatch):
+    error = openai.AuthenticationError("no", response=httpx.Response(401, request=REQUEST), body=None)
+    with pytest.raises(SystemExit, match="rejected your API key"):
+        run_chat(monkeypatch, FailingModel(error), "hi")

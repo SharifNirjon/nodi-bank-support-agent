@@ -7,10 +7,22 @@ from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
+from openai import AuthenticationError, OpenAIError
 
 from graph import build_graph
 from guardrails import mask
 from prompts import FAQ_RULES, HANDOFF_RULES, SYSTEM_PROMPT, TOOL_RULES
+
+
+MODEL = "openai/gpt-6-luna"
+
+
+def build_model() -> ChatOpenAI:
+    load_dotenv()
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        raise SystemExit("OPENROUTER_API_KEY is missing. Add it to .env")
+    return ChatOpenAI(model=MODEL, base_url="https://openrouter.ai/api/v1", api_key=api_key, timeout=30)
 
 
 def load_faqs() -> list[dict]:
@@ -60,15 +72,9 @@ def main() -> None:
     parser.add_argument("--debug", action="store_true", help="print each node and tool, with numbers masked")
     args = parser.parse_args()
 
-    load_dotenv()
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("OPENROUTER_API_KEY is missing. Add it to .env")
-
     faqs = load_faqs()
     system_prompt = None if args.no_system else build_system_prompt([] if args.no_faq else faqs)
-    model = ChatOpenAI(model="openai/gpt-6-luna", base_url="https://openrouter.ai/api/v1", api_key=api_key)
-    graph = build_graph(model, faqs, system_prompt)
+    graph = build_graph(build_model(), faqs, system_prompt)
 
     chat_number = 1
     waiting_for_confirmation = False
@@ -93,13 +99,19 @@ def main() -> None:
             graph_input = {"messages": [HumanMessage(user_input)]}
 
         waiting_for_confirmation = False
-        for step in graph.stream(graph_input, config, stream_mode="updates"):
-            for node, update in step.items():
-                if args.debug:
-                    print_debug(node, update)
-                if node == "__interrupt__":
-                    waiting_for_confirmation = True
-                    print("Bot:", update[0].value)
+        try:
+            for step in graph.stream(graph_input, config, stream_mode="updates"):
+                for node, update in step.items():
+                    if args.debug:
+                        print_debug(node, update)
+                    if node == "__interrupt__":
+                        waiting_for_confirmation = True
+                        print("Bot:", update[0].value)
+        except AuthenticationError:
+            raise SystemExit("OpenRouter rejected your API key. Check OPENROUTER_API_KEY in .env")
+        except OpenAIError as error:
+            print(f"Bot: Sorry, I can't reach the AI service right now ({type(error).__name__}). Please try again.")
+            continue
         if waiting_for_confirmation:
             continue
 

@@ -4,7 +4,7 @@ A command-line support agent for a fictional bank. It answers in English, Bangla
 
 ## Run it
 
-Needs Python 3.10+ and an [OpenRouter](https://openrouter.ai) API key.
+Needs Python 3.11+ and an [OpenRouter](https://openrouter.ai) API key.
 
 ```
 python -m venv .venv
@@ -55,7 +55,7 @@ flowchart LR
 | `guardrails.py` | Text checks: OTPs, language, masking, numbers |
 | `prompts.py`, `messages.py` | Model instructions and fixed replies |
 | `bank_api.py`, `faq.json` | Mock bank and FAQs |
-| `evaluation/`, `tests/` | 60 evaluation cases and 178 tests |
+| `evaluation/`, `tests/` | 62 evaluation cases and 189 tests |
 
 ## Key decisions
 
@@ -67,7 +67,7 @@ flowchart LR
 
 ## Results
 
-59 of 60 cases passed every check, with no unsupported numbers or FAQ IDs, and all 13 handoffs were correct. Two repeat runs scored 58 and 60. Details, failures and blind spots are in [EVAL.md](EVAL.md).
+61 of 62 cases passed every check, with no unsupported numbers or FAQ IDs, and all 15 handoffs were correct. Two repeat runs passed all 62. Details, failures and blind spots are in [EVAL.md](EVAL.md).
 
 ## Known limitations
 
@@ -75,7 +75,14 @@ flowchart LR
 - The model decides what counts as a complaint or fraud, so it can miss one.
 - Anyone can lock another customer's account with three wrong OTPs.
 - Chats and OTP counts are kept in memory and are lost on exit.
-- An API error ends the program.
+- If the AI service is down, the bot can only apologise. There is no second model.
 
-**Next:** retry API errors and fall back to a second model, store chats in a database, check claims as well as numbers, and test with real customer messages.
+**Next:** fall back to a second model, store chats in a database, check claims as well as numbers, and test with real customer messages.
 
+## Use of AI
+
+I used **Claude Code** to write most of the code, tests, evaluation and documentation, and its **Ponytail** plugin to review the code.
+
+- **My part:** I set the requirements and security rules for each step, built the agent one layer at a time, ran and compared the layers, and chose which fixes to make.
+- **Checking the AI's work:** 189 tests, plus evaluation with the real model, run more than once.
+- **Where the AI was wrong:** it called the OTP lock fixed, but a repeat evaluation showed it could still fail. Its next fix then blocked some fraud reports from reaching a human, which the Ponytail review caught. Both are now fixed and tested.

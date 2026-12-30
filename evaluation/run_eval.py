@@ -7,7 +7,6 @@ python evaluation/run_eval.py --only seed-01 ...   some cases, prints only
 import argparse
 import copy
 import json
-import os
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -17,19 +16,16 @@ from pathlib import Path
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent))
 
-from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 
 import bank_api
-from chat import build_system_prompt, load_faqs
+from chat import MODEL, build_model, build_system_prompt, load_faqs
 from evaluation.scoring import score_case, summarise
 from graph import build_graph
 from guardrails import mask
 
-MODEL = "openai/gpt-6-luna"  # keep the same as chat.py
-# OpenRouter price in USD per token, read on 2026-12-30.
+# OpenRouter price of the model in chat.py, in USD per token, read on 2026-12-30.
 PRICE = {"input": 0.10e-6, "cache_read": 0.01e-6, "cache_write": 0.125e-6, "output": 0.50e-6}
 WORKERS = 4
 FRESH_ACCOUNTS = copy.deepcopy(bank_api.ACCOUNTS)
@@ -130,11 +126,7 @@ def run_case(case: dict, model, faqs: list[dict]) -> dict:
 
 
 def run_real_case(case: dict) -> dict:
-    load_dotenv(HERE.parent / ".env")
-    model = ChatOpenAI(
-        model=MODEL, base_url="https://openrouter.ai/api/v1", api_key=os.environ["OPENROUTER_API_KEY"], timeout=60,
-    )
-    return run_case(case, model, load_faqs())
+    return run_case(case, build_model(), load_faqs())
 
 
 def mask_all(value):
@@ -174,9 +166,12 @@ def main() -> None:
             raise SystemExit(f"Unknown case IDs: {', '.join(sorted(unknown))}")
         cases = [case for case in cases if case["id"] in args.only]
 
+    build_model()  # stops here with a clear message if the API key is missing
     # Separate processes, because the bank data is a module-level variable.
     with ProcessPoolExecutor(WORKERS) as pool:
         runs = list(pool.map(run_real_case, cases))
+    if all(run["error"] for run in runs):
+        raise SystemExit(f"Every case failed, so nothing was saved. First error: {runs[0]['error']}")
     faqs = load_faqs()
     scores = [score_case(case, run, faqs) for case, run in zip(cases, runs)]
     summary = summarise(cases, runs, scores)
