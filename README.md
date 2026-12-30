@@ -79,6 +79,3 @@ flowchart LR
 
 **Next:** retry API errors and fall back to a second model, store chats in a database, check claims as well as numbers, and test with real customer messages.
 
-## Use of AI
-
-I used Claude Code to write most of the code, tests, evaluation and documentation, one layer at a time. I set the requirements and security rules for each layer, ran the agent, compared the layers, and decided which fixes to make.
