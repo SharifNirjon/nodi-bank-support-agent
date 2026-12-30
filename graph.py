@@ -1,32 +1,37 @@
-"""The agent as a LangGraph: agent -> guard -> tools -> agent."""
+"""The agent as a LangGraph.
+
+agent -> guard -> tools -> agent   when the model asks for a tool
+agent -> check -> end              when the model writes a reply
+"""
 
 import json
 import re
+from collections import Counter
+from typing import Literal, get_args
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
 import bank_api
+import messages as fixed
+from guardrails import (
+    BANGLA_DIGITS,
+    customer_texts,
+    customer_typed,
+    detect_language,
+    find_problems,
+    is_clear_yes,
+    mask,
+)
 
 MAX_FAILED_OTPS = 3
 MAX_TOOL_CALLS = 5  # per customer message
 
-LOCKED_MESSAGE = (
-    "For your security, I can't continue here. A human agent will take over.\n"
-    "নিরাপত্তার জন্য আমি আর এগোতে পারছি না। একজন মানব প্রতিনিধি আপনাকে সাহায্য করবেন।"
-)
-STUCK_MESSAGE = (
-    "Sorry, I couldn't complete that. Would you like a human agent to help?\n"
-    "দুঃখিত, কাজটি শেষ করতে পারিনি। একজন মানব প্রতিনিধির সাহায্য চান?"
-)
-CONFIRM_BANGLA = "আপনার কার্ডটি ব্লক করব? নিশ্চিত করতে \"হ্যাঁ\" লিখুন। অন্য কিছু লিখলে বাতিল হবে।"
-CONFIRM_LATIN = (
-    'Shall I block your card? Reply "yes" to confirm. Anything else cancels.\n'
-    'Apnar card block korbo? Confirm korte "ha" likhun. Onno kichu likhle cancel hobe.'
-)
+Reason = Literal["complaint", "suspected_fraud", "human_request", "low_confidence", "verification_failed"]
+Language = Literal["english", "bangla", "banglish"]
 
 
 # ---------- State ----------
@@ -35,6 +40,7 @@ class State(MessagesState):  # MessagesState already has "messages"
     verified_account: str | None
     failed_otp_count: int
     locked: bool
+    handoff: dict | None
 
 
 # ---------- Tools the model can ask for ----------
@@ -63,46 +69,20 @@ def block_card(account_id: str, reason: str) -> dict:
     return bank_api.block_card(account_id, reason)
 
 
-TOOLS = {t.name: t for t in [verify_customer, get_account_balance, get_card_status, block_card]}
+@tool
+def handoff_to_human(reason: Reason, language: Language, summary: str) -> dict:
+    """Hand the chat to a human agent. Needs no verification.
+
+    language: the language the customer writes in. banglish is Bangla in English letters.
+    summary: 1-2 English sentences telling the human agent what the customer needs.
+    """
+    return {"reason": reason, "language": language, "summary": mask(summary)}
+
+
+TOOLS = {t.name: t for t in [verify_customer, get_account_balance, get_card_status, block_card, handoff_to_human]}
 
 
 # ---------- Helpers ----------
-
-BANGLA_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
-
-YES_WORDS = {
-    "yes", "yeah", "yep", "confirm", "confirmed",
-    "ha", "haa", "hae", "hya", "hyan", "hyaa", "ji", "jee",
-    "হ্যাঁ", "হ্যা", "হাঁ", "হা", "জি", "জী", "জ্বি", "জ্বী",
-}
-# Words that may come with a yes. Any word outside both sets cancels.
-FILLER_WORDS = {
-    "please", "block", "it", "my", "the", "card", "now",
-    "plz", "amar", "ta", "cardta", "korun", "koren", "koro", "kore", "din", "den", "dao",
-    "প্লিজ", "আমার", "কার্ড", "কার্ডটা", "কার্ডটি", "ব্লক", "করুন", "করেন", "করো", "করে", "দিন", "দেন", "দাও",
-}
-
-
-def is_clear_yes(answer: str) -> bool:
-    text = re.sub("[\u200c\u200d]", "", answer.lower())
-    if "?" in text:
-        return False
-    words = {word for word in re.split(r"[\s,.!।\"'-]+", text) if word}
-    return bool(words & YES_WORDS) and words <= YES_WORDS | FILLER_WORDS
-
-
-def customer_typed(number: str, messages: list) -> bool:
-    """True if the customer wrote this whole number, in English or Bangla digits."""
-    if not re.fullmatch(r"[0-9]+", number):
-        return False
-    # Allows "1234 567 890" and "1234-567-890", but not part of a longer number.
-    pattern = r"(?<!\d)" + r"[\s-]?".join(number) + r"(?!\d)"
-    return any(
-        re.search(pattern, message.text.translate(BANGLA_DIGITS))
-        for message in messages
-        if isinstance(message, HumanMessage)
-    )
-
 
 def clean_args(args: dict) -> dict:
     """Make every argument text, and turn account numbers and OTPs into plain digits."""
@@ -113,56 +93,86 @@ def clean_args(args: dict) -> dict:
     return cleaned
 
 
-def tool_calls_this_turn(messages: list) -> int:
+def count_this_turn(messages: list, message_type: type) -> int:
+    """Count messages of one type since the customer last wrote."""
     count = 0
     for message in reversed(messages):
         if isinstance(message, HumanMessage):
             break
-        count += isinstance(message, ToolMessage)
+        count += isinstance(message, message_type)
     return count
 
 
 def refusal_reason(state: State, call: dict) -> str | None:
-    """Rules 1, 2, 3 and 5. Returns why the call is refused, or None if it is allowed."""
+    """Return why this tool call is refused, or None if it is allowed."""
     name, args = call["name"], call["args"]
 
-    if state.get("locked"):  # rule 5
-        return "Refused: this conversation is locked. A human agent will take over."
     if name not in TOOLS:
         return "Refused: there is no such tool."
     if any(arg not in args for arg in TOOLS[name].args):
         return "Refused: some information is missing. Ask the customer for it."
 
-    if name == "verify_customer":  # rule 3
+    if name == "handoff_to_human":  # allowed even when locked or not verified
+        if args["reason"] not in get_args(Reason) or args["language"] not in get_args(Language):
+            return "Refused: use one of the listed values for reason and language."
+        if args["reason"] == "verification_failed":
+            return "Refused: only the system creates this handoff."
+        if args["reason"] == "low_confidence" and len(customer_texts(state["messages"])) < 2:
+            return "Refused: say the information isn't available and offer a human first. Hand off only if they agree."
+        return None
+
+    if state.get("locked"):
+        return "Refused: this conversation is locked. A human agent will take over."
+
+    verified = state.get("verified_account")
+    if name == "verify_customer":
+        if verified == args["account_id"]:
+            return "Refused: the customer is already verified for this account."
+        if verified:
+            return "Refused: only one account per chat. Tell the customer to start a new chat for another account."
         if not customer_typed(args["account_id"], state["messages"]):
             return "Refused: the customer has not given this account number. Ask for it."
         if not customer_typed(args["otp"], state["messages"]):
             return "Refused: the customer has not given this OTP. Ask for it."
         return None
 
-    if not state.get("verified_account"):  # rule 1
+    if not verified:
         return "Refused: the customer is not verified. Ask for their account number and OTP."
-    if args["account_id"] != state["verified_account"]:  # rule 2
-        return "Refused: the customer is not verified for this account."
+    if args["account_id"] != verified:
+        return "Refused: only one account per chat. Tell the customer to start a new chat for another account."
     return None
+
+
+def lock_and_hand_off(state: State, tool_message: ToolMessage) -> dict:
+    """Too many wrong OTPs: lock the chat and create the handoff here, without the model."""
+    language = detect_language(state["messages"])
+    request = customer_texts(state["messages"])[0][:200]
+    handoff = handoff_to_human.invoke({
+        "reason": "verification_failed",
+        "language": language,
+        "summary": f'Verification stopped after too many wrong OTPs. The customer first wrote: "{request}"',
+    })
+    return {"locked": True, "handoff": handoff, "messages": [tool_message, AIMessage(fixed.LOCKED[language])]}
 
 
 # ---------- Graph ----------
 
-def build_graph(model, system_prompt: str | None = None):
+def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
     model = model.bind_tools(list(TOOLS.values()), parallel_tool_calls=False)
     system = [SystemMessage(system_prompt)] if system_prompt else []
+    failed_by_account = Counter()  # shared by every chat that uses this graph
 
     def agent(state: State) -> dict:
-        if state.get("locked"):
-            return {"messages": [AIMessage(LOCKED_MESSAGE)]}
-        if tool_calls_this_turn(state["messages"]) >= MAX_TOOL_CALLS:
-            return {"messages": [AIMessage(STUCK_MESSAGE)]}
+        language = detect_language(state["messages"])
+        if state.get("locked") or state.get("handoff"):
+            return {"messages": [AIMessage(fixed.HANDOFF[language])]}
+        if count_this_turn(state["messages"], ToolMessage) >= MAX_TOOL_CALLS:
+            return {"messages": [AIMessage(fixed.NOT_AVAILABLE[language])]}
 
         response = model.invoke(system + state["messages"])
         # Keep only the first tool call, even if the model asks for several.
         calls = [{**call, "args": clean_args(call["args"])} for call in response.tool_calls[:1]]
-        text = response.text or ("" if calls else STUCK_MESSAGE)
+        text = response.text or ("" if calls else fixed.NOT_AVAILABLE[language])
         return {"messages": [AIMessage(text, tool_calls=calls)]}
 
     def guard(state: State) -> dict:
@@ -171,11 +181,13 @@ def build_graph(model, system_prompt: str | None = None):
         if reason:
             return {"messages": [ToolMessage(reason, tool_call_id=call["id"])]}
 
-        if call["name"] == "block_card":  # rule 4
-            last_customer_text = [m.text for m in state["messages"] if isinstance(m, HumanMessage)][-1]
-            in_bangla = re.search("[\u0980-\u09ff]", last_customer_text)
+        if call["name"] == "verify_customer" and failed_by_account[call["args"]["account_id"]] >= MAX_FAILED_OTPS:
+            refused = ToolMessage("Refused: too many failed attempts.", tool_call_id=call["id"])
+            return lock_and_hand_off(state, refused)
+
+        if call["name"] == "block_card":
             # The graph pauses here. On resume this node runs again from the top.
-            answer = interrupt(CONFIRM_BANGLA if in_bangla else CONFIRM_LATIN)
+            answer = interrupt(fixed.CONFIRM_BLOCK[detect_language(state["messages"])])
             if not is_clear_yes(answer):
                 cancelled = "Cancelled: the customer did not confirm. The card was NOT blocked."
                 return {"messages": [ToolMessage(cancelled, tool_call_id=call["id"]), HumanMessage(answer)]}
@@ -184,30 +196,64 @@ def build_graph(model, system_prompt: str | None = None):
     def tools(state: State) -> dict:
         call = state["messages"][-1].tool_calls[0]
         result = TOOLS[call["name"]].invoke(call["args"])
-        update = {"messages": [ToolMessage(json.dumps(result), tool_call_id=call["id"])]}
+        tool_message = ToolMessage(json.dumps(result), tool_call_id=call["id"])
+
+        if call["name"] == "handoff_to_human":
+            return {"handoff": result, "messages": [tool_message, AIMessage(fixed.HANDOFF[result["language"]])]}
 
         if call["name"] == "verify_customer":
+            account_id = call["args"]["account_id"]
             if result["verified"]:
-                # The failure count is not reset, so one good login can't buy more guesses.
-                update["verified_account"] = call["args"]["account_id"]
-            else:
-                update["failed_otp_count"] = state.get("failed_otp_count", 0) + 1
-                update["locked"] = update["failed_otp_count"] >= MAX_FAILED_OTPS
-        return update
+                failed_by_account[account_id] = 0
+                return {"verified_account": account_id, "messages": [tool_message]}
+
+            # Unknown accounts and wrong OTPs take the same path, so the reply gives nothing away.
+            failed_by_account[account_id] += 1
+            failed = state.get("failed_otp_count", 0) + 1
+            if max(failed, failed_by_account[account_id]) >= MAX_FAILED_OTPS:
+                return {"failed_otp_count": failed, **lock_and_hand_off(state, tool_message)}
+            reply = AIMessage(fixed.VERIFY_FAILED[detect_language(state["messages"])])
+            return {"failed_otp_count": failed, "messages": [tool_message, reply]}
+
+        return {"messages": [tool_message]}
+
+    def check(state: State) -> dict:
+        draft = state["messages"][-1]
+        problems = find_problems(draft.text, faqs, state["messages"])
+        if not problems:
+            return {}
+        if count_this_turn(state["messages"], SystemMessage):  # already retried once
+            language = detect_language(state["messages"])
+            return {"messages": [AIMessage(fixed.NOT_AVAILABLE[language], id=draft.id)]}  # same id: replaces it
+        note = (
+            f"Your last draft was not shown. The FAQs and tool results don't support: {', '.join(problems)}. "
+            "Reply again without them. If the information isn't available, say so and offer a human agent."
+        )
+        return {"messages": [RemoveMessage(draft.id), SystemMessage(note)]}
 
     def after_agent(state: State) -> str:
-        return "guard" if state["messages"][-1].tool_calls else END
+        return "guard" if state["messages"][-1].tool_calls else "check"
 
     def after_guard(state: State) -> str:
-        # Still the model's request: allowed. Anything newer: guard added a refusal.
-        return "tools" if isinstance(state["messages"][-1], AIMessage) else "agent"
+        last = state["messages"][-1]
+        if not isinstance(last, AIMessage):
+            return "agent"  # guard added a refusal
+        return "tools" if last.tool_calls else END  # END: guard locked the chat
+
+    def after_tools(state: State) -> str:
+        return END if isinstance(state["messages"][-1], AIMessage) else "agent"  # END: fixed reply
+
+    def after_check(state: State) -> str:
+        return "agent" if isinstance(state["messages"][-1], SystemMessage) else END
 
     graph = StateGraph(State)
     graph.add_node("agent", agent)
     graph.add_node("guard", guard)
     graph.add_node("tools", tools)
+    graph.add_node("check", check)
     graph.add_edge(START, "agent")
-    graph.add_conditional_edges("agent", after_agent, ["guard", END])
-    graph.add_conditional_edges("guard", after_guard, ["tools", "agent"])
-    graph.add_edge("tools", "agent")
+    graph.add_conditional_edges("agent", after_agent, ["guard", "check"])
+    graph.add_conditional_edges("guard", after_guard, ["tools", "agent", END])
+    graph.add_conditional_edges("tools", after_tools, ["agent", END])
+    graph.add_conditional_edges("check", after_check, ["agent", END])
     return graph.compile(checkpointer=InMemorySaver())

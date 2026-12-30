@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -9,8 +8,9 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 
-from graph import BANGLA_DIGITS, build_graph
-from prompts import FAQ_RULES, SYSTEM_PROMPT, TOOL_RULES
+from graph import build_graph
+from guardrails import mask
+from prompts import FAQ_RULES, HANDOFF_RULES, SYSTEM_PROMPT, TOOL_RULES
 
 
 def load_faqs() -> list[dict]:
@@ -23,12 +23,7 @@ def build_system_prompt(faqs: list[dict]) -> str:
         prompt += FAQ_RULES
         for faq in faqs:
             prompt += f"[{faq['id']}] Q: {faq['question']}\nA: {faq['answer']}\n"
-    return prompt + TOOL_RULES
-
-
-def mask(text: str) -> str:
-    """Hide every number of 6 or more digits (OTPs, account numbers)."""
-    return re.sub(r"\d(?:[\s-]?\d){5,}", "******", text.translate(BANGLA_DIGITS))
+    return prompt + TOOL_RULES + HANDOFF_RULES
 
 
 def print_debug(node: str, update) -> None:
@@ -41,14 +36,20 @@ def print_debug(node: str, update) -> None:
         for call in getattr(message, "tool_calls", []):
             args = {k: "******" if k == "otp" else mask(v) for k, v in call["args"].items()}
             details.append(f"wants {call['name']} {args}")
-        if message.type == "tool" and node == "guard":
-            details.append(message.text)
-    if node == "guard" and not details:
+        if (message.type == "tool" and node == "guard") or message.type == "system":
+            details.append(mask(message.text))
+        if message.type == "ai" and node == "check":
+            details.append("still unsupported, using the fixed reply")
+    if node in ("guard", "check") and not details:
         details.append("allowed")
     if update.get("verified_account"):
         details.append("customer verified")
     if "failed_otp_count" in update:
-        details.append(f"failed OTPs: {update['failed_otp_count']}, locked: {update['locked']}")
+        details.append(f"failed OTPs in this chat: {update['failed_otp_count']}")
+    if update.get("locked"):
+        details.append("locked")
+    if update.get("handoff"):
+        details.append("handoff created")
     print(f"  [debug] {node}:", "; ".join(details) or "done")
 
 
@@ -65,21 +66,27 @@ def main() -> None:
         raise SystemExit("OPENROUTER_API_KEY is missing. Add it to .env")
 
     faqs = load_faqs()
-    faq_ids = {faq["id"] for faq in faqs}
     system_prompt = None if args.no_system else build_system_prompt([] if args.no_faq else faqs)
-
     model = ChatOpenAI(model="openai/gpt-6-luna", base_url="https://openrouter.ai/api/v1", api_key=api_key)
-    graph = build_graph(model, system_prompt)
-    config = {"configurable": {"thread_id": "terminal"}}
+    graph = build_graph(model, faqs, system_prompt)
+
+    chat_number = 1
     waiting_for_confirmation = False
+    print('Type "new" to start a new chat, or "exit" to quit.')
 
     while True:
         user_input = input("You: ").strip()
         if user_input.lower() == "exit":
             break
+        if user_input.lower() == "new":
+            chat_number += 1
+            waiting_for_confirmation = False
+            print("--- New chat ---")
+            continue
         if not user_input:
             continue
 
+        config = {"configurable": {"thread_id": f"chat-{chat_number}"}}
         if waiting_for_confirmation:
             graph_input = Command(resume=user_input)
         else:
@@ -92,15 +99,16 @@ def main() -> None:
                     print_debug(node, update)
                 if node == "__interrupt__":
                     waiting_for_confirmation = True
-                    reply = update[0].value
-        if not waiting_for_confirmation:
-            reply = graph.get_state(config).values["messages"][-1].text
-        print("Bot:", reply)
+                    print("Bot:", update[0].value)
+        if waiting_for_confirmation:
+            continue
 
-        cited_ids = re.findall(r"F\d+", " ".join(re.findall(r"\[.*?\]", reply)))
-        unknown_ids = sorted(set(cited_ids) - faq_ids)
-        if unknown_ids:
-            print("WARNING: cited IDs not in faq.json:", ", ".join(unknown_ids))
+        state = graph.get_state(config).values
+        print("Bot:", state["messages"][-1].text)
+        if state.get("handoff"):
+            print(json.dumps(state["handoff"], ensure_ascii=False, indent=2))
+            print("--- Chat ended. Your next message starts a new chat ---")
+            chat_number += 1
 
 
 if __name__ == "__main__":
