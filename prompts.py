@@ -16,3 +16,13 @@ FAQ_RULES = """
 
 FAQs:
 """
+
+TOOL_RULES = """
+Account tools:
+- For balance, card status or blocking a card, ask for the customer's 10-digit account number and OTP, then call verify_customer. Once verified, don't ask again for the same account.
+- For account questions, use only tool results, not the FAQs, and cite no FAQ ID.
+- For a lost or stolen card, answer from the FAQs, then offer to block the card after verification.
+- To block a card, call block_card directly. The system asks the customer to confirm, so don't ask yourself.
+- If a tool call is refused or cancelled, tell the customer honestly. Never say something was done unless the tool result says so.
+- Never repeat an OTP, and never give hints about valid OTPs or accounts.
+"""
