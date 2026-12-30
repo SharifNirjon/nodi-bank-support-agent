@@ -140,3 +140,30 @@ def test_second_bad_reply_becomes_the_fixed_message():
 def test_balance_from_a_tool_result_can_be_shown():
     app, _ = start(call("get_account_balance", account_id=RAHIM), AIMessage("BDT 45,250.75"), verified=True)
     assert last(say(app, "balance?")) == "BDT 45,250.75"
+
+
+# Reply check: Bangla script for a customer who doesn't use it
+
+IN_BANGLA, IN_BANGLISH = "দিনে সর্বোচ্চ BDT 300,000। [F05]", "Dine shorboccho BDT 300,000. [F05]"
+
+
+def test_wrong_script_is_retried():
+    app, model = start(AIMessage(IN_BANGLA), AIMessage(IN_BANGLISH))
+    assert last(say(app, "NPSB limit koto?")) == IN_BANGLISH
+    assert "English letters" in model.seen[1][-1].text
+
+
+def test_correct_answer_in_the_wrong_script_is_shown_if_the_retry_fails():
+    app, model = start(AIMessage(IN_BANGLA), AIMessage(IN_BANGLA))
+    assert last(say(app, "NPSB limit koto?")) == IN_BANGLA and model.calls == 2
+
+
+def test_wrong_number_in_the_wrong_script_is_never_shown():
+    app, _ = start(AIMessage("BDT 900,000 দিনে"), AIMessage("BDT 900,000 দিনে"))
+    assert last(say(app, "NPSB limit koto?")) == fixed.NOT_AVAILABLE["banglish"]
+
+
+def test_bangla_customer_can_get_bangla_after_an_english_message():
+    app, model = start(AIMessage("ঠিক আছে।"), AIMessage(IN_BANGLA))
+    say(app, "হ্যালো")
+    assert last(say(app, "NPSB limit?")) == IN_BANGLA and model.calls == 2

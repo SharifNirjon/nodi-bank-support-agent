@@ -62,7 +62,7 @@ def last(state):
 
 def start(*replies, verified=False):
     """Build the graph. With verified=True, the customer is already verified as Rahim."""
-    model = FakeModel(*([verify(), AIMessage("verified")] if verified else []), *replies)
+    model = FakeModel(*([AIMessage("verified")] if verified else []), *replies)
     app = g.build_graph(model, load_faqs())
     if verified:
         assert say(app, f"{RAHIM} otp {OTP}")["verified_account"] == RAHIM

@@ -25,6 +25,31 @@ def customer_typed(number: str, messages: list) -> bool:
     return any(re.search(pattern, text.translate(BANGLA_DIGITS)) for text in customer_texts(messages))
 
 
+def find_otp_attempt(messages: list) -> tuple[str, str] | None:
+    """If the customer's latest message holds an OTP, return (account number, OTP).
+
+    An OTP is a 6-digit number in a message that says "OTP" or has almost no other words. Amounts of money don't count.
+    The account number may come from an earlier message.
+    """
+    texts = [text.translate(BANGLA_DIGITS) for text in customer_texts(messages)]
+    account_pattern = r"(?<!\d)\d(?:[\s-]?\d){9}(?!\d)"
+    accounts = [number for text in texts for number in re.findall(account_pattern, text)]
+    if not accounts:
+        return None
+
+    latest = re.sub(account_pattern, " # ", texts[-1])
+    match = re.search(r"(?<!\d)(?<!\d[\s-])\d(?:[\s-]?\d){5}(?![\s-]?\d)", latest)
+    if not match:
+        return None
+    otp = re.sub(r"[\s-]", "", match[0])
+    other_words = [word for word in latest.split() if not re.search(r"[\d#]", word)]
+    says_otp = re.search(r"(?i)otp|ওটিপি", latest)
+    is_money = any(kind == "money" and value == Decimal(otp) for kind, value, _ in find_numbers(latest))
+    if is_money or not (says_otp or len(other_words) <= 3):
+        return None
+    return re.sub(r"[\s-]", "", accounts[-1]), otp
+
+
 def mask(text: str) -> str:
     """Hide every number of 6 or more digits, and any number written after "OTP"."""
     text = re.sub(r"\d(?:[\s-]?\d){5,}", "******", text.translate(BANGLA_DIGITS))
@@ -49,6 +74,12 @@ def detect_language(messages: list) -> str:
         if set(re.findall(r"[a-z]+", text.lower())) & BANGLISH_WORDS:
             return "banglish"
     return "english"
+
+
+def uses_wrong_script(reply: str, messages: list) -> bool:
+    """True if the reply has Bangla letters but the customer never used any in this chat."""
+    bangla_letters = "[\u0980-\u09e5]"
+    return bool(re.search(bangla_letters, reply)) and not re.search(bangla_letters, " ".join(customer_texts(messages)))
 
 
 # ---------- Confirmation ----------

@@ -6,6 +6,7 @@ agent -> check -> end              when the model writes a reply
 
 import json
 import re
+import uuid
 from collections import Counter
 from typing import Literal, get_args
 
@@ -22,9 +23,11 @@ from guardrails import (
     customer_texts,
     customer_typed,
     detect_language,
+    find_otp_attempt,
     find_problems,
     is_clear_yes,
     mask,
+    uses_wrong_script,
 )
 
 MAX_FAILED_OTPS = 3
@@ -169,6 +172,14 @@ def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
         if count_this_turn(state["messages"], ToolMessage) >= MAX_TOOL_CALLS:
             return {"messages": [AIMessage(fixed.NOT_AVAILABLE[language])]}
 
+        # Every OTP must be checked and counted, so this doesn't wait for the model to ask for it.
+        customer_just_wrote = isinstance(state["messages"][-1], HumanMessage)
+        attempt = find_otp_attempt(state["messages"])
+        if customer_just_wrote and attempt and not state.get("verified_account"):
+            args = {"account_id": attempt[0], "otp": attempt[1]}
+            call = {"name": "verify_customer", "args": args, "id": f"code_{uuid.uuid4().hex[:12]}"}
+            return {"messages": [AIMessage("", tool_calls=[call])]}
+
         response = model.invoke(system + state["messages"])
         # Keep only the first tool call, even if the model asks for several.
         calls = [{**call, "args": clean_args(call["args"])} for call in response.tool_calls[:1]]
@@ -220,15 +231,26 @@ def build_graph(model, faqs: list[dict], system_prompt: str | None = None):
     def check(state: State) -> dict:
         draft = state["messages"][-1]
         problems = find_problems(draft.text, faqs, state["messages"])
-        if not problems:
+        wrong_script = uses_wrong_script(draft.text, state["messages"])
+        if not problems and not wrong_script:
             return {}
         if count_this_turn(state["messages"], SystemMessage):  # already retried once
+            if not problems:
+                return {}  # a correct answer in the wrong script is still better than no answer
             language = detect_language(state["messages"])
             return {"messages": [AIMessage(fixed.NOT_AVAILABLE[language], id=draft.id)]}  # same id: replaces it
-        note = (
-            f"Your last draft was not shown. The FAQs and tool results don't support: {', '.join(problems)}. "
-            "Reply again without them. If the information isn't available, say so and offer a human agent."
-        )
+
+        note = "Your last draft was not shown. "
+        if problems:
+            note += (
+                f"The FAQs and tool results don't support: {', '.join(problems)}. "
+                "Reply again without them. If the information isn't available, say so and offer a human agent. "
+            )
+        if wrong_script:
+            note += (
+                "The customer has not used Bangla script. Write the reply in English letters: "
+                "Banglish if their latest message is Banglish, otherwise English."
+            )
         return {"messages": [RemoveMessage(draft.id), SystemMessage(note)]}
 
     def after_agent(state: State) -> str:
